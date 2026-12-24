@@ -61,9 +61,16 @@ jobs:
           readelf="$toolchain/bin/llvm-readelf"
           target=aarch64-linux-android24
           out="$GITHUB_WORKSPACE/android_out"
-          # mkfs requires AOSP's libext2_blkid. defrag uses an outdated
-          # exfat_write_checksum_sector signature.
-          modules=(fsck.exfat dump.exfat tune.exfat exfatlabel exfat2img)
+          echo "NDK sysroot blkid candidates:"
+          find "$toolchain/sysroot" -iname '*blkid*'
+          echo "Runner system libraries:"
+          ldconfig -p | grep blkid || true
+          deps_start=$(date +%s%N)
+          deps="$out/e2fsprogs"
+          bash scripts/build_android_blkid.sh "$cc" "$target" "$deps"
+          "$readelf" -d "$deps/libext2_blkid.so" | grep -F '[libext2_uuid.so]'
+          # defrag still uses an outdated exfat_write_checksum_sector signature.
+          modules=(mkfs.exfat fsck.exfat dump.exfat tune.exfat exfatlabel exfat2img)
           args=()
           for module in "${modules[@]}"; do
             args+=(--module "$module")
@@ -73,7 +80,8 @@ jobs:
           python3 scripts/android_bp_to_ninja.py \
             --root . \
             --out "$out" \
-            --cc "$cc" \
+            --cc "$cc -I$deps/lib -I$deps/lib/blkid" \
+            --shared-lib "libext2_blkid=$deps/libext2_blkid.so" \
             --ar "$ar" \
             --target "$target" \
             "${args[@]}"
@@ -81,6 +89,7 @@ jobs:
           ninja -f "$out/build.ninja" -v
 
           built=$(date +%s%N)
+          "$readelf" -d "$out/bin/mkfs.exfat" | grep -F '[libext2_blkid.so]'
           for module in "${modules[@]}"; do
             echo "Checking $module"
             "$readelf" --file-header "$out/bin/$module" | grep -E 'Machine: +AArch64'
@@ -90,6 +99,7 @@ jobs:
           {
             echo "Trial ${{ matrix.trial }} on ${ImageVersion:-ubuntu-24.04}"
             echo "NDK: $ndk"
+            echo "Dependencies ms: $(((start-deps_start)/1000000))"
             echo "Generate ms: $(((generated-start)/1000000))"
             echo "Ninja ms: $(((built-generated)/1000000))"
             echo "Checkout interval RX bytes: $((RX_CHECKOUT-RX_START))"
