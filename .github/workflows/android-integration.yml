@@ -1,4 +1,4 @@
-name: Android integration
+name: Android integration benchmark
 
 # A full AOSP checkout does not fit reliably in a standard GitHub-hosted
 # runner. This workflow parses the Android.bp subset used by exfatprogs,
@@ -8,9 +8,7 @@ name: Android integration
 on:
   push:
     branches:
-      - master
-      - exfat-next
-  workflow_dispatch:
+      - android_ci_benchmark
 
 permissions:
   contents: read
@@ -21,21 +19,32 @@ concurrency:
 
 jobs:
   android-build:
-    # Manual runs are limited to exfat-next.
-    if: >-
-      github.event_name == 'push' ||
-      github.ref == 'refs/heads/exfat-next'
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
+      - name: Record runner network baseline
+        run: |
+          iface=$(ip -4 route show default | awk 'NR==1 {print $5}')
+          net="/sys/class/net/$iface/statistics"
+          echo "NET_DIR=$net" >> "$GITHUB_ENV"
+          echo "RX_START=$(cat "$net/rx_bytes")" >> "$GITHUB_ENV"
+          echo "TX_START=$(cat "$net/tx_bytes")" >> "$GITHUB_ENV"
+
       - name: Check out exfatprogs
         uses: actions/checkout@v4
 
       - name: Generate Ninja rules and build Android binaries
         shell: bash
         run: |
-          set -euxo pipefail
+          set -euo pipefail
+          rx=$(cat "$NET_DIR/rx_bytes")
+          tx=$(cat "$NET_DIR/tx_bytes")
+          start=$(date +%s%N)
 
           ndk=${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}
           if [[ -z "$ndk" ]]; then
@@ -57,8 +66,24 @@ jobs:
             --ar "$ar" \
             --target "$target" \
             --module fsck.exfat
+          generated=$(date +%s%N)
           ninja -f "$out/build.ninja" -v
 
+          built=$(date +%s%N)
           for binary in "$out"/bin/*; do
             "$readelf" --file-header "$binary"
           done
+          end_rx=$(cat "$NET_DIR/rx_bytes")
+          end_tx=$(cat "$NET_DIR/tx_bytes")
+          {
+            echo "Trial ${{ matrix.trial }} on ${ImageVersion:-ubuntu-24.04}"
+            echo "NDK: $ndk"
+            echo "Generate ms: $(((generated-start)/1000000))"
+            echo "Ninja ms: $(((built-generated)/1000000))"
+            echo "Checkout interval RX bytes: $((rx-RX_START))"
+            echo "Build interval RX bytes: $((end_rx-rx))"
+            echo "Measured RX bytes: $((end_rx-RX_START))"
+            echo "Measured TX bytes: $((end_tx-TX_START))"
+            echo "Output bytes: $(du -sb "$out" | cut -f1)"
+            echo "Binary bytes: $(stat -c %s "$out/bin/fsck.exfat")"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
