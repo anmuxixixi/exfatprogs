@@ -38,13 +38,16 @@ jobs:
       - name: Check out exfatprogs
         uses: actions/checkout@v4
 
+      - name: Test the Blueprint parser and Ninja rules
+        run: |
+          echo "RX_CHECKOUT=$(cat "$NET_DIR/rx_bytes")" >> "$GITHUB_ENV"
+          python3 -B scripts/test_android_bp_to_ninja.py
+
       - name: Generate Ninja rules and build Android binaries
         shell: bash
         run: |
           set -euo pipefail
           rx=$(cat "$NET_DIR/rx_bytes")
-          tx=$(cat "$NET_DIR/tx_bytes")
-          start=$(date +%s%N)
 
           ndk=${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}
           if [[ -z "$ndk" ]]; then
@@ -58,20 +61,29 @@ jobs:
           readelf="$toolchain/bin/llvm-readelf"
           target=aarch64-linux-android24
           out="$GITHUB_WORKSPACE/android_out"
+          # mkfs requires AOSP's libext2_blkid. defrag uses an outdated
+          # exfat_write_checksum_sector signature.
+          modules=(fsck.exfat dump.exfat tune.exfat exfatlabel exfat2img)
+          args=()
+          for module in "${modules[@]}"; do
+            args+=(--module "$module")
+          done
 
+          start=$(date +%s%N)
           python3 scripts/android_bp_to_ninja.py \
             --root . \
             --out "$out" \
             --cc "$cc" \
             --ar "$ar" \
             --target "$target" \
-            --module fsck.exfat
+            "${args[@]}"
           generated=$(date +%s%N)
           ninja -f "$out/build.ninja" -v
 
           built=$(date +%s%N)
-          for binary in "$out"/bin/*; do
-            "$readelf" --file-header "$binary"
+          for module in "${modules[@]}"; do
+            echo "Checking $module"
+            "$readelf" --file-header "$out/bin/$module" | grep -E 'Machine: +AArch64'
           done
           end_rx=$(cat "$NET_DIR/rx_bytes")
           end_tx=$(cat "$NET_DIR/tx_bytes")
@@ -80,10 +92,13 @@ jobs:
             echo "NDK: $ndk"
             echo "Generate ms: $(((generated-start)/1000000))"
             echo "Ninja ms: $(((built-generated)/1000000))"
-            echo "Checkout interval RX bytes: $((rx-RX_START))"
+            echo "Checkout interval RX bytes: $((RX_CHECKOUT-RX_START))"
+            echo "Test interval RX bytes: $((rx-RX_CHECKOUT))"
             echo "Build interval RX bytes: $((end_rx-rx))"
             echo "Measured RX bytes: $((end_rx-RX_START))"
             echo "Measured TX bytes: $((end_tx-TX_START))"
             echo "Output bytes: $(du -sb "$out" | cut -f1)"
-            echo "Binary bytes: $(stat -c %s "$out/bin/fsck.exfat")"
+            for module in "${modules[@]}"; do
+              echo "$module bytes: $(stat -c %s "$out/bin/$module")"
+            done
           } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -69,6 +69,9 @@ NDK_SHARED_LIBS = {
     "libz": ["-lz"],
 }
 
+# Known AOSP dependencies still need an explicit link argument when built.
+AOSP_SHARED_LIBS = {"libext2_blkid"}
+
 
 class BlueprintError(Exception):
     pass
@@ -100,10 +103,10 @@ class Lexer:
         self.column = 1
 
     def _advance(self, value: str) -> None:
-        lines = value.splitlines(keepends=True)
-        if len(lines) > 1:
-            self.line += len(lines) - 1
-            self.column = len(lines[-1]) + 1
+        newlines = value.count("\n")
+        if newlines:
+            self.line += newlines
+            self.column = len(value) - value.rindex("\n")
         else:
             self.column += len(value)
         self.offset += len(value)
@@ -258,7 +261,7 @@ class BuildGraph:
         self.modules: dict[str, Module] = {}
         self._resolved_defaults: dict[str, dict[str, list[str]]] = {}
 
-    def load(self) -> None:
+    def load(self, shared_libs: dict[str, list[str]]) -> None:
         blueprint_files = sorted(self.root.rglob("Android.bp"))
         if not blueprint_files:
             raise BlueprintError(f"no Android.bp files found below {self.root}")
@@ -296,7 +299,7 @@ class BuildGraph:
                     string_list(module, property_name)
                 self.modules[name] = module
 
-        self.validate()
+        self.validate(shared_libs)
 
     def require(self, owner: Module, name: str, expected_kinds: set[str]) -> Module:
         dependency = self.modules.get(name)
@@ -312,7 +315,7 @@ class BuildGraph:
             )
         return dependency
 
-    def validate(self) -> None:
+    def validate(self, shared_libs: dict[str, list[str]]) -> None:
         for module in self.modules.values():
             for name in string_list(module, "defaults"):
                 self.require(module, name, {"cc_defaults"})
@@ -320,6 +323,13 @@ class BuildGraph:
                 self.require(module, name, {"cc_library_headers"})
             for name in string_list(module, "static_libs"):
                 self.require(module, name, {"cc_library_static"})
+            for name in string_list(module, "shared_libs"):
+                if name not in shared_libs and name not in AOSP_SHARED_LIBS:
+                    raise BlueprintError(
+                        f"{module.source_file}: {module.name} references unknown "
+                        f"shared library {name!r}; check the name or pass "
+                        f"--shared-lib {name}=-l<library>"
+                    )
             for source in string_list(module, "srcs"):
                 path = self.root / module.directory / source
                 if not path.is_file():
@@ -409,7 +419,6 @@ class NinjaGenerator:
         self.selected_modules = selected_modules
         self.outputs: dict[str, Path] = {}
         self.objects: dict[str, list[Path]] = {}
-        self.generated_modules: list[str] = []
 
     @staticmethod
     def safe_name(name: str) -> str:
@@ -441,7 +450,7 @@ class NinjaGenerator:
             seen.add(name)
             header = self.graph.require(module, name, {"cc_library_headers"})
             for include_dir in string_list(header, "export_include_dirs"):
-                result.append(f"-I{header.directory / include_dir}")
+                result.append(f"-I{self.graph.root / header.directory / include_dir}")
         return result
 
     def static_dependencies(self, module: Module) -> list[Path]:
@@ -542,7 +551,6 @@ class NinjaGenerator:
         build_modules = self.build_modules()
         if not build_modules:
             raise BlueprintError("no cc_library_static or cc_binary modules found")
-        self.generated_modules = [module.name for module in build_modules]
 
         for module in build_modules:
             self.outputs[module.name] = self.module_output(module)
@@ -570,7 +578,8 @@ class NinjaGenerator:
             "  description = CC $out",
             "",
             "rule ar",
-            "  command = $ar rcs $out $in",
+            # ar rcs alone retains members removed from srcs.
+            "  command = rm -f -- $out.tmp && $ar rcs $out.tmp $in && mv -f -- $out.tmp $out",
             "  description = AR $out",
             "",
             "rule link",
@@ -585,7 +594,7 @@ class NinjaGenerator:
             flags.extend(properties["cflags"])
             flags.extend(self.include_flags(module, properties))
             for source, obj in zip(properties["srcs"], self.objects[module.name]):
-                source_path = module.directory / source
+                source_path = self.graph.root / module.directory / source
                 lines.extend(
                     [
                         f"build {ninja_path(obj)}: cc {ninja_path(source_path)}",
@@ -615,10 +624,8 @@ class NinjaGenerator:
                 ]
             )
 
-        binary_outputs = " ".join(
-            ninja_path(self.outputs[module.name]) for module in binary_modules
-        )
-        lines.extend([f"build all: phony {binary_outputs}", "default all", ""])
+        outputs = " ".join(ninja_path(path) for path in self.outputs.values())
+        lines.extend([f"build all: phony {outputs}", "default all", ""])
 
         ninja_file = self.out / "build.ninja"
         ninja_file.parent.mkdir(parents=True, exist_ok=True)
@@ -671,8 +678,8 @@ def main() -> int:
     out = args.out.resolve()
     try:
         graph = BuildGraph(root)
-        graph.load()
         mappings = shared_lib_mappings(args.shared_lib)
+        graph.load(mappings)
         ninja_file = NinjaGenerator(
             graph,
             out,

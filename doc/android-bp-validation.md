@@ -26,20 +26,26 @@ failures.  It is not a complete replacement for a Soong build inside AOSP.
 
 - `scripts/android_bp_to_ninja.py`: parses the supported Blueprint subset and
   generates `build.ninja`.
-- `.github/workflows/android-integration.yml` builds `fsck.exfat` with the
-  Android NDK on pushes to `master` and `exfat-next`. Manual builds run only
-  on `exfat-next`.
+- `.github/workflows/android-integration.yml` runs the regression tests and
+  builds five tools with the Android NDK on pushes to `master` and
+  `exfat-next`. Manual builds run only on `exfat-next`.
 
 ## Prerequisites for a local Linux check
 
-On Debian or Ubuntu:
+On x86-64 Debian or Ubuntu:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y clang ninja-build python3 libblkid-dev
+sudo apt-get install -y clang binutils ninja-build python3 file libblkid-dev
 ```
 
 Run all commands below from the exfatprogs repository root.
+
+Run the parser and incremental build tests with the host toolchain:
+
+```sh
+python3 -B scripts/test_android_bp_to_ninja.py
+```
 
 ## Quick host-build validation
 
@@ -81,13 +87,6 @@ file "$out/bin/mkfs.exfat"
 ldd "$out/bin/mkfs.exfat"
 ```
 
-After inspecting the result, the complete local build can be removed by
-deleting that one output directory:
-
-```sh
-rm -rf -- "$out"
-```
-
 The generated Ninja file sets `builddir` to `android_out`, so `.ninja_log`,
 `.ninja_deps`, objects, libraries, and binaries all remain below that directory.
 
@@ -105,23 +104,26 @@ python3 scripts/android_bp_to_ninja.py \
   --cc "$toolchain/bin/clang" \
   --ar "$toolchain/bin/llvm-ar" \
   --target aarch64-linux-android24 \
-  --module fsck.exfat
+  --module fsck.exfat --module dump.exfat --module tune.exfat \
+  --module exfatlabel --module exfat2img
 
 ninja -f "$out/build.ninja" -v
-"$toolchain/bin/llvm-readelf" --file-header "$out/bin/fsck.exfat"
+for tool in fsck.exfat dump.exfat tune.exfat exfatlabel exfat2img; do
+  "$toolchain/bin/llvm-readelf" --file-header "$out/bin/$tool"
+done
 ```
 
-The resulting ELF header should report AArch64.  The NDK alone is sufficient
-for `fsck.exfat`, but it does not provide AOSP modules such as
-`libext2_blkid`.  A true Android build of `mkfs.exfat` therefore also requires
-compatible Android headers and a library for that module, or an occasional
-full Soong integration build.
+Each ELF header should report AArch64. CI parses all Android.bp files but
+skips compiling two binaries. `mkfs.exfat` needs the AOSP `libext2_blkid`
+headers and library, which the NDK does not provide. `defrag.exfat` still
+calls `exfat_write_checksum_sector` with the old argument list.
 
 ## Validating selected modules
 
 `--module` may be repeated to generate rules for more than one executable:
 
 ```sh
+out="$PWD/android_out"
 python3 scripts/android_bp_to_ninja.py \
   --root . \
   --out "$out" \
@@ -142,7 +144,9 @@ because external Soong shared libraries must be mapped deliberately.
   exfatprogs; it is not a general Blueprint or Soong implementation.
 - Product variables, namespaces, generated sources, APEX packaging, and the
   complete Android module graph are outside its scope.
-- `--shared-lib NAME=LINK_ARG` maps linking only.  Any headers exported by that
+- Shared library names are checked across all modules. Names outside the NDK
+  mappings and the known AOSP dependency `libext2_blkid` require an explicit
+  `--shared-lib NAME=LINK_ARG` mapping. Any headers exported by that
   Soong library must also be made visible to Clang for a host check.
 - A successful host build validates the graph and C compilation, but it does
   not prove Android ABI compatibility.  The NDK build in CI provides that
