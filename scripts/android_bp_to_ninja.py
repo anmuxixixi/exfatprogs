@@ -409,6 +409,7 @@ class NinjaGenerator:
         target: str,
         shared_libs: dict[str, list[str]],
         selected_modules: list[str],
+        shared_includes: dict[str, list[Path]] | None = None,
     ) -> None:
         self.graph = graph
         self.out = out
@@ -417,6 +418,7 @@ class NinjaGenerator:
         self.target = target
         self.shared_libs = shared_libs
         self.selected_modules = selected_modules
+        self.shared_includes = shared_includes or {}
         self.outputs: dict[str, Path] = {}
         self.objects: dict[str, list[Path]] = {}
 
@@ -451,6 +453,9 @@ class NinjaGenerator:
             header = self.graph.require(module, name, {"cc_library_headers"})
             for include_dir in string_list(header, "export_include_dirs"):
                 result.append(f"-I{self.graph.root / header.directory / include_dir}")
+        for name in properties["shared_libs"]:
+            for directory in self.shared_includes.get(name, []):
+                result.append(f"-I{directory}")
         return result
 
     def static_dependencies(self, module: Module) -> list[Path]:
@@ -614,7 +619,12 @@ class NinjaGenerator:
         for module in binary_modules:
             inputs = self.objects[module.name] + self.static_dependencies(module)
             input_text = " ".join(ninja_path(path) for path in inputs)
-            ldlibs = shell_words(self.shared_dependencies(module))
+            link_args = self.shared_dependencies(module)
+            # Track mapped shared objects without adding them to $in twice.
+            libraries = [ninja_path(arg) for arg in link_args if Path(arg).is_absolute()]
+            if libraries:
+                input_text += " | " + " ".join(libraries)
+            ldlibs = shell_words(link_args)
             lines.extend(
                 [
                     f"build {ninja_path(self.outputs[module.name])}: link {input_text}",
@@ -653,6 +663,10 @@ def parse_args() -> argparse.Namespace:
         metavar="NAME=LINK_ARG",
         help="map an additional Soong shared library to a linker argument",
     )
+    parser.add_argument(
+        "--shared-include", action="append", default=[], metavar="NAME=DIR",
+        help="add an exported include directory for users of a mapped library",
+    )
     return parser.parse_args()
 
 
@@ -679,6 +693,14 @@ def main() -> int:
     try:
         graph = BuildGraph(root)
         mappings = shared_lib_mappings(args.shared_lib)
+        includes: dict[str, list[Path]] = {}
+        for value in args.shared_include:
+            name, _, directory = value.partition("=")
+            if name not in mappings or not directory or not Path(directory).is_dir():
+                raise BlueprintError(
+                    f"invalid --shared-include {value!r}; expected mapped NAME=DIR"
+                )
+            includes.setdefault(name, []).append(Path(directory).resolve())
         graph.load(mappings)
         ninja_file = NinjaGenerator(
             graph,
@@ -688,6 +710,7 @@ def main() -> int:
             args.target,
             mappings,
             args.module,
+            includes,
         ).generate()
     except BlueprintError as error:
         print(f"android_bp_to_ninja: error: {error}", file=sys.stderr)

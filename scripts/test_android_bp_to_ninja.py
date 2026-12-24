@@ -64,6 +64,34 @@ class BlueprintTests(unittest.TestCase):
             self.load(typo)
         self.load(typo, ["libunknown=-lunknown"])
 
+    def test_mapped_library_inputs(self):
+        self.load(LIB + """
+            cc_binary {
+                name: "app", srcs: ["first.c"], static_libs: ["libtest"],
+                shared_libs: ["libext2_blkid"],
+            }
+        """)
+        headers = self.cwd / "headers"
+        headers.mkdir()
+        library = self.cwd / "libext2_blkid.so"
+        library.touch()
+        self.libs["libext2_blkid"] = [str(library)]
+        ninja = NinjaGenerator(
+            self.graph, self.out, "clang", "ar", "x86_64-linux-gnu",
+            self.libs, ["app"], {"libext2_blkid": [headers]},
+        ).generate()
+        commands = subprocess.check_output(
+            ["ninja", "-f", ninja, "-t", "commands"], cwd=self.cwd, text=True,
+        ).splitlines()
+        users = [line for line in commands if f"-I{headers}" in line]
+        self.assertEqual(len(users), 1)
+        self.assertIn("/obj/app/", users[0])
+        inputs = subprocess.check_output(
+            ["ninja", "-f", ninja, "-t", "query", self.out / "bin/app"],
+            cwd=self.cwd, text=True,
+        )
+        self.assertIn(str(library), inputs)
+
     def test_token_position(self):
         token = Lexer("// comment\n\n  cc_binary", Path("Android.bp")).tokens()[0]
         self.assertEqual((token.line, token.column), (3, 3))

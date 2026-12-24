@@ -80,7 +80,9 @@ jobs:
           python3 scripts/android_bp_to_ninja.py \
             --root . \
             --out "$out" \
-            --cc "$cc -I$deps/lib -I$deps/lib/blkid" \
+            --cc "$cc" \
+            --shared-include "libext2_blkid=$deps/lib" \
+            --shared-include "libext2_blkid=$deps/lib/blkid" \
             --shared-lib "libext2_blkid=$deps/libext2_blkid.so" \
             --ar "$ar" \
             --target "$target" \
