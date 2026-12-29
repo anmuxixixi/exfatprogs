@@ -248,8 +248,20 @@ jobs:
         CFLAGS: --static
         PKG_CONFIG_PATH: /usr/${{ matrix.host }}/local/lib/pkgconfig
       run: |
+        if [ "${{ matrix.name }}" = i686 ]; then
+          # Trap on undefined shifts without linking libubsan into static binaries.
+          export CFLAGS="$CFLAGS -fsanitize=shift -fsanitize-undefined-trap-on-error"
+        fi
         ./configure --host=${{ matrix.host }} --enable-tests
         make -j$((`nproc`+1))
+
+    - name: Test 32-bit volume serial generation
+      if: matrix.name == 'i686'
+      run: |
+        img="$(mktemp)"
+        trap 'rm -f "$img"' EXIT
+        truncate -s 64M "$img"
+        ${{ matrix.run }} ./mkfs/mkfs.exfat "$img"
 
     - name: Run internal tests
       run: |
