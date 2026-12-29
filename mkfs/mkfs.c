@@ -42,7 +42,7 @@ static unsigned int get_new_serial(void)
 
 	clock_gettime(CLOCK_REALTIME, &ts);
 
-	return (unsigned int)(ts.tv_nsec << 12 | ts.tv_sec);
+	return ((unsigned int)ts.tv_nsec << 12) | (unsigned int)ts.tv_sec;
 }
 
 static inline unsigned long long gpt_backup_array_byte_offset(const struct exfat_blk_dev *bd,
