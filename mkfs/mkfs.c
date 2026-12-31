@@ -33,6 +33,8 @@
 struct exfat_mkfs_info finfo;
 static int fd_rnddev = -1;
 
+#define EXFAT_FAT_WRITE_BATCH_ENTRIES	(16 * 1024)
+
 /* random serial generator based on current time */
 static unsigned int get_new_serial(void)
 {
@@ -40,7 +42,7 @@ static unsigned int get_new_serial(void)
 
 	clock_gettime(CLOCK_REALTIME, &ts);
 
-	return (unsigned int)(ts.tv_nsec << 12 | ts.tv_sec);
+	return ((unsigned int)ts.tv_nsec << 12) | (unsigned int)ts.tv_sec;
 }
 
 static inline unsigned long long gpt_backup_array_byte_offset(const struct exfat_blk_dev *bd,
@@ -609,22 +611,54 @@ static int write_fat_entry(struct exfat_user_input *ui, int fd,
 static int write_fat_entries(struct exfat_user_input *ui, int fd,
 		unsigned int clu, unsigned int length)
 {
-	int ret;
+	__le32 *fat_entries;
+	unsigned long long fat_entry_offset;
+	size_t write_size;
+	unsigned int end_clu, max_write_count, write_count, i;
 	unsigned int count;
 
 	count = clu + round_up(length, ui->cluster_size) / ui->cluster_size;
+	if (count == clu)
+		return clu - 1;
 
-	for (; clu < count - 1; clu++) {
-		ret = write_fat_entry(ui, fd, cpu_to_le32(clu + 1), clu);
-		if (ret)
-			return ret;
+	max_write_count = MIN(count - clu, EXFAT_FAT_WRITE_BATCH_ENTRIES);
+	fat_entries = malloc((size_t)max_write_count * sizeof(*fat_entries));
+	if (!fat_entries) {
+		exfat_err("Cannot allocate FAT write buffer: out of memory\n");
+		return -ENOMEM;
 	}
 
-	ret = write_fat_entry(ui, fd, cpu_to_le32(EXFAT_EOF_CLUSTER), clu);
-	if (ret)
-		return ret;
+	end_clu = count - 1;
+	while (clu <= end_clu) {
+		write_count = MIN(count - clu, max_write_count);
+		for (i = 0; i < write_count; i++) {
+			unsigned int entry_clu = clu + i;
 
-	return clu;
+			if (entry_clu == end_clu)
+				fat_entries[i] = cpu_to_le32(EXFAT_EOF_CLUSTER);
+			else
+				fat_entries[i] = cpu_to_le32(entry_clu + 1);
+		}
+
+		write_size = write_count * sizeof(*fat_entries);
+		fat_entry_offset = finfo.target.byte.ofs + finfo.fat_byte_off +
+				(unsigned long long)clu * sizeof(*fat_entries);
+		if (!exfat_write_full(fd, fat_entries, write_size, fat_entry_offset)) {
+			exfat_err("write failed, FAT entry offset : %u, count : %u\n",
+				  clu, write_count);
+			free(fat_entries);
+			return -1;
+		}
+
+		if (ui->verify)
+			memcpy(ui->fat_table_buff + clu * sizeof(*fat_entries),
+					fat_entries, write_size);
+
+		clu += write_count;
+	}
+
+	free(fat_entries);
+	return end_clu;
 }
 
 static int exfat_create_fat_table(struct exfat_blk_dev *bd,
@@ -907,7 +941,8 @@ static int exfat_pack_bitmap(const struct exfat_user_input *ui)
 
 	for (;;) {
 		bitmap_clu_cnt = bitmap_clu_len / ui->cluster_size;
-		if (finfo.clu_byte_off - bitmap_clu_len < fat_byte_end ||
+		if (finfo.clu_byte_off < bitmap_clu_len ||
+				finfo.clu_byte_off - bitmap_clu_len < fat_byte_end ||
 				finfo.total_clu_cnt > EXFAT_MAX_NUM_CLUSTER -
 					bitmap_clu_cnt)
 			return -1;
@@ -1080,6 +1115,11 @@ static int exfat_build_mkfs_info(struct exfat_blk_dev *bd, struct exfat_user_inp
 
 	finfo.fat_byte_off = round_up(start_ofs + 24 * bd->sector_size,
 			ui->boundary_align) - start_ofs;
+	if (finfo.fat_byte_off >= finfo.target.byte.len ||
+			finfo.target.byte.len - finfo.fat_byte_off <= 8 * num_fats) {
+		exfat_err("target too small to hold exFAT metadata\n");
+		return -ENOSPC;
+	}
 	max_clusters = (finfo.target.byte.len - finfo.fat_byte_off - 8 * num_fats - 1) /
 		(ui->cluster_size + 4 * num_fats) + 1;
 	finfo.fat_byte_len = round_up((max_clusters + 2) * 4,
@@ -1123,6 +1163,12 @@ static int exfat_build_mkfs_info(struct exfat_blk_dev *bd, struct exfat_user_inp
 	finfo.root_start_clu = finfo.ut_start_clu + clu_len / ui->cluster_size;
 	finfo.root_byte_off = finfo.ut_byte_off + clu_len;
 	finfo.root_byte_len = sizeof(struct exfat_dentry) * 3;
+
+	if (finfo.root_byte_off > finfo.target.byte.len ||
+			ui->cluster_size > finfo.target.byte.len - finfo.root_byte_off) {
+		exfat_err("target too small to hold exFAT metadata\n");
+		return -ENOSPC;
+	}
 
 	return 0;
 }
